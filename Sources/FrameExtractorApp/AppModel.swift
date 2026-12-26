@@ -17,7 +17,10 @@ enum IntervalUnit: String, CaseIterable, Identifiable {
 struct PickedFrame: Identifiable, Equatable {
     let id = UUID()
     let time: Double
-    var thumbnail: NSImage?
+}
+
+struct Problem: Equatable {
+    let title: String, message: String
 }
 
 @MainActor @Observable
@@ -25,7 +28,8 @@ final class AppModel {
     enum Phase: Equatable {
         case idle
         case running(done: Int, total: Int)
-        case finished(count: Int, bytes: Int64, folder: URL)
+        /// `count` is lower than `total` when the export was stopped or failed part-way.
+        case finished(count: Int, total: Int, bytes: Int64, folder: URL)
     }
 
     private(set) var info: VideoInfo?
@@ -33,17 +37,20 @@ final class AppModel {
     private(set) var phase: Phase = .idle
     private(set) var frameBytes: Int?          // measured size of one frame in the chosen format
     private(set) var picks: [PickedFrame] = []
+    private(set) var thumbnails: [UUID: NSImage] = [:]
+    private(set) var recents: [URL] = NSDocumentController.shared.recentDocumentURLs
     private(set) var now = 0.0
-    var errorText: String?
+    var problem: Problem?
+    @ObservationIgnored weak var undoManager: UndoManager?
 
     var format: OutputFormat = OutputFormat(rawValue: UserDefaults.standard.string(forKey: "format") ?? "") ?? .auto {
-        didSet { if format != oldValue { UserDefaults.standard.set(format.rawValue, forKey: "format"); phase = .idle; measure() } }
+        didSet { if format != oldValue { UserDefaults.standard.set(format.rawValue, forKey: "format"); clearResult(); measure() } }
     }
-    var mode: FrameMode = .picked { didSet { if mode != oldValue { phase = .idle } } }
-    var every = 1.0
-    var unit: IntervalUnit = .seconds
-    var start: Double?
-    var end: Double?
+    var mode: FrameMode = .picked { didSet { if mode != oldValue { clearResult() } } }
+    var every = 1.0 { didSet { if every != oldValue { clearResult() } } }
+    var unit: IntervalUnit = .seconds { didSet { if unit != oldValue { clearResult() } } }
+    private(set) var start: Double? { didSet { if start != oldValue { clearResult() } } }
+    private(set) var end: Double? { didSet { if end != oldValue { clearResult() } } }
     /// The default folder. Each video gets one folder of its own inside it.
     var folder: URL = UserDefaults.standard.string(forKey: "folder").map { URL(fileURLWithPath: $0) }
         ?? FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask)[0].appendingPathComponent("Extracted Frames") {
@@ -52,6 +59,9 @@ final class AppModel {
 
     let player = AVPlayer()
     private var cancelFlag = CancelFlag()
+    private var openTask: Task<Void, Never>?
+    private var savedPicks: [URL: [PickedFrame]] = [:]   // so reopening a video brings its frames back
+    private var whenStopped: (() -> Void)?
     private var measureTask: Task<Void, Never>?
     private var thumbnailer: AVAssetImageGenerator?
 
@@ -64,7 +74,15 @@ final class AppModel {
     var isRunning: Bool { if case .running = phase { return true }; return false }
     var resolved: OutputFormat? { info.map { format.resolved(for: $0) } }
     var hasRange: Bool { start != nil || end != nil }
-    var canExport: Bool { info != nil && !isRunning && (mode != .picked || !picks.isEmpty) }
+    var canExport: Bool { info != nil && !isRunning && !isLoading && (mode != .picked || !picks.isEmpty) && intervalProblem == nil }
+    var intervalProblem: String? {
+        guard mode == .interval else { return nil }
+        if unit == .frames { return every >= 1 && every <= 1_000_000 && every == every.rounded() ? nil : "Enter a whole number, 1 or more." }
+        return every > 0 ? nil : "Enter a number above 0."
+    }
+    var exportedFolder: URL? { if case .finished(_, _, _, let folder) = phase { return folder }; return nil }
+    /// The earlier result no longer describes what Export would do.
+    private func clearResult() { if !isRunning { phase = .idle } }
 
     private var selection: FrameSelection {
         switch mode {
@@ -75,7 +93,8 @@ final class AppModel {
     }
     private var range: ClosedRange<Double>? {
         guard let info, hasRange, mode != .picked else { return nil }
-        let s = start ?? 0, e = end ?? info.duration
+        // The reader stops just before the end time, so step past it to include the frame at End.
+        let s = start ?? 0, e = end.map { $0 + 0.001 } ?? info.duration
         return s < e ? s...e : nil
     }
     private var job: ExtractionJob? {
@@ -100,23 +119,38 @@ final class AppModel {
         if panel.runModal() == .OK, let url = panel.url { open(url) }
     }
 
-    func open(_ url: URL) {
-        guard !isRunning else { return }
+    /// `temporary` marks a copy handed over by Photos, which is no use in Open Recent.
+    func open(_ url: URL, temporary: Bool = false) {
+        guard !isRunning else {
+            problem = Problem(title: "Can’t Open “\(url.lastPathComponent)” Yet",
+                              message: "Frames are being exported. Stop the export or wait for it to finish, then open this video.")
+            return
+        }
+        openTask?.cancel()
         isLoading = true
-        Task {
-            defer { isLoading = false }
+        openTask = Task {
             do {
                 let new = try await VideoInfo.load(url)
-                info = new; start = nil; end = nil; picks = []; now = 0; phase = .idle
+                guard !Task.isCancelled else { return }
+                if let old = info { savedPicks[old.url] = picks }
+                undoManager?.removeAllActions(withTarget: self)
+                info = new; start = nil; end = nil; picks = savedPicks[new.url] ?? []; now = 0; phase = .idle
                 let g = AVAssetImageGenerator(asset: new.asset)
                 g.appliesPreferredTrackTransform = true; g.maximumSize = CGSize(width: 320, height: 320)
                 g.requestedTimeToleranceBefore = .zero; g.requestedTimeToleranceAfter = .zero
                 thumbnailer = g
                 player.replaceCurrentItem(with: AVPlayerItem(asset: new.asset))
+                if !temporary { NSDocumentController.shared.noteNewRecentDocumentURL(url); recents = NSDocumentController.shared.recentDocumentURLs }
                 measure()
-            } catch { errorText = error.localizedDescription }
+            } catch {
+                guard !Task.isCancelled else { return }
+                problem = Problem(title: "Couldn’t Open “\(url.lastPathComponent)”", message: error.localizedDescription)
+            }
+            isLoading = false
         }
     }
+
+    func clearRecents() { NSDocumentController.shared.clearRecentDocuments(nil); recents = [] }
 
     func drop(_ providers: [NSItemProvider]) -> Bool {
         guard !isRunning, let p = providers.first else { return false }
@@ -136,13 +170,19 @@ final class AppModel {
                 if (try? FileManager.default.copyItem(at: url, to: to)) != nil { copy = to }
             }
             let message = error?.localizedDescription ?? "That item could not be opened as a video."
-            Task { @MainActor [copy] in if let copy { self.open(copy) } else { self.errorText = message } }
+            Task { @MainActor [copy] in if let copy { self.open(copy, temporary: true) } else { self.problem = Problem(title: "Couldn’t Open the Dropped Item", message: message) } }
         }
         return true
     }
 
     // MARK: Player
 
+    private var frameLength: Double { 1 / max(info?.fps ?? 1, 1) }
+    /// At the very end the player reports the video's length, but still shows the last frame.
+    private func clamped(_ t: Double) -> Double { min(max(0, t), max(0, (info?.duration ?? 0) - frameLength)) }
+    private var shownTime: Double { clamped(player.currentTime().seconds) }
+
+    func togglePlay() { if player.rate == 0 { player.play() } else { player.pause() } }
     func step(_ n: Int) { player.pause(); player.currentItem?.step(byCount: n) }
     func seek(_ t: Double) {
         player.pause()
@@ -152,33 +192,48 @@ final class AppModel {
     // MARK: Picked frames
 
     func addFrame() {
-        guard let info, !isRunning else { return }
+        guard info != nil, !isRunning else { return }
         player.pause()
-        let t = max(0, player.currentTime().seconds), frame = 1 / max(info.fps, 1)
-        mode = .picked; phase = .idle
+        let t = shownTime, frame = frameLength
+        mode = .picked
         guard !picks.contains(where: { abs($0.time - t) < frame / 2 }) else { return }
         let pick = PickedFrame(time: t)
-        picks.append(pick); picks.sort { $0.time < $1.time }
+        setPicks((picks + [pick]).sorted { $0.time < $1.time }, "Add Frame")
         guard let g = thumbnailer else { return }
         Task {
             guard let image = try? await g.image(at: CMTime(seconds: t, preferredTimescale: 90000)).image else { return }
-            if let i = picks.firstIndex(where: { $0.id == pick.id }) { picks[i].thumbnail = NSImage(cgImage: image, size: .zero) }
+            thumbnails[pick.id] = NSImage(cgImage: image, size: .zero)
         }
     }
-    func remove(_ pick: PickedFrame) { picks.removeAll { $0.id == pick.id } }
-    func removeAll() { picks = [] }
+    /// The selected frame that the player is showing, if any.
+    var currentPick: PickedFrame? {
+        guard mode == .picked, info != nil else { return nil }
+        let t = clamped(now)
+        return picks.first { abs($0.time - t) < frameLength / 2 }
+    }
+    func remove(_ pick: PickedFrame) { setPicks(picks.filter { $0.id != pick.id }, "Remove Frame") }
+    func removeAll() { setPicks([], "Remove All Frames") }
+
+    private func setPicks(_ new: [PickedFrame], _ action: String) {
+        guard !isRunning else { return }
+        let old = picks
+        undoManager?.registerUndo(withTarget: self) { model in MainActor.assumeIsolated { model.setPicks(old, action) } }
+        undoManager?.setActionName(action)
+        mode = .picked; picks = new; clearResult()
+    }
 
     // MARK: Part of video
 
-    func markStart() { start = now; if let e = end, e <= now { end = nil } }
-    func markEnd() { end = now; if let s = start, s >= now { start = nil } }
+    func markStart() { let t = shownTime; start = t; if let e = end, e < t { end = nil } }
+    func markEnd() { let t = shownTime; end = t; if let s = start, s > t { start = nil } }
     func clearRange() { start = nil; end = nil }
 
     func chooseFolder() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = false; panel.canChooseDirectories = true; panel.canCreateDirectories = true
         panel.prompt = "Choose"
-        if panel.runModal() == .OK, let url = panel.url { folder = url }
+        guard let window = NSApp.mainWindow else { return }
+        panel.beginSheetModal(for: window) { [weak self] in if $0 == .OK, let url = panel.url { self?.folder = url } }
     }
 
     // MARK: Extracting
@@ -203,6 +258,7 @@ final class AppModel {
         let flag = cancelFlag, total = job.estimatedFrames
         let out = job.folder
         phase = .running(done: 0, total: total)
+        problem = nil
         let tally = Tally()
         Task {
             let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled], reason: "Extracting frames")
@@ -221,19 +277,26 @@ final class AppModel {
                         })
                     }
                 }
-                phase = .finished(count: count, bytes: tally.bytes, folder: out)
-            } catch ExtractionError.cancelled {
-                phase = tally.count > 0 ? .finished(count: tally.count, bytes: tally.bytes, folder: out) : .idle
-                Self.removeIfEmpty(out)
+                phase = .finished(count: count, total: count, bytes: tally.bytes, folder: out)
             } catch {
-                phase = tally.count > 0 ? .finished(count: tally.count, bytes: tally.bytes, folder: out) : .idle
+                let saved = tally.count
+                phase = saved > 0 ? .finished(count: saved, total: max(total, saved), bytes: tally.bytes, folder: out) : .idle
                 Self.removeIfEmpty(out)
-                errorText = error.localizedDescription
+                if case ExtractionError.cancelled = error {} else {
+                    problem = Problem(title: saved > 0 ? "The Export Stopped Early" : "Couldn’t Export Frames", message: error.localizedDescription)
+                }
             }
+            whenStopped?(); whenStopped = nil
         }
     }
 
     func cancel() { cancelFlag.cancel() }
+    func showExport() { if let exportedFolder { NSWorkspace.shared.open(exportedFolder) } }
+    /// Stops the export, then calls back once the frames being written are complete.
+    func stop(then done: @escaping () -> Void) {
+        guard isRunning else { return done() }
+        whenStopped = done; cancel()
+    }
 
     /// rmdir only succeeds on an empty folder, so saved frames can never be removed here.
     private static func removeIfEmpty(_ url: URL) { rmdir(url.path) }

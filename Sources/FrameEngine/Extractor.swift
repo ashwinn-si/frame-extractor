@@ -18,11 +18,13 @@ public struct ExtractionJob: Sendable {
     }
     public var estimatedFrames: Int {
         let d = range.map { $0.upperBound - $0.lowerBound } ?? info.duration
+        // A part of a frame still shows that frame. The small margin absorbs rounding in the duration.
+        let all = max(1, Int((d * info.fps - 0.01).rounded(.up)))
         switch selection {
         case .times(let t): return t.count
-        case .every: return max(1, Int((d * info.fps).rounded()))
-        case .nth(let n): return max(1, Int((d * info.fps / Double(max(1, n))).rounded(.up)))
-        case .interval(let s): return max(1, Int((d / max(s, 0.001)).rounded(.up)))
+        case .every: return all
+        case .nth(let n): return (all + max(1, n) - 1) / max(1, n)
+        case .interval(let s): return min(all, max(1, Int((d / max(s, 0.001)).rounded(.up))))
         }
     }
 }

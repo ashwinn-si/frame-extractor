@@ -2,7 +2,7 @@
 # Builds "dist/Frame Extractor.app" and "dist/Frame Extractor.dmg".
 set -euo pipefail
 cd "$(dirname "$0")/.."
-VERSION=1.1
+VERSION=1.1.1
 APP="dist/Frame Extractor.app"
 swift build -c release --product FrameExtractorApp
 rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -27,7 +27,7 @@ cat > "$APP/Contents/Info.plist" <<P
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>$VERSION</string>
-<key>CFBundleVersion</key><string>2</string>
+<key>CFBundleVersion</key><string>3</string>
 <key>LSMinimumSystemVersion</key><string>26.0</string>
 <key>LSApplicationCategoryType</key><string>public.app-category.photography</string>
 <key>NSHighResolutionCapable</key><true/>

@@ -16,7 +16,8 @@ enum IntervalUnit: String, CaseIterable, Identifiable {
 
 struct PickedFrame: Identifiable, Equatable {
     let id = UUID()
-    let time: Double
+    let span: FrameSpan
+    var time: Double { span.start }
 }
 
 struct Problem: Equatable {
@@ -94,7 +95,8 @@ final class AppModel {
     private var range: ClosedRange<Double>? {
         guard let info, hasRange, mode != .picked else { return nil }
         // The reader stops just before the end time, so step past it to include the frame at End.
-        let s = start ?? 0, e = end.map { $0 + 0.001 } ?? info.duration
+        // Start just inside the frame at Start, or rounding could let in the frame before it.
+        let s = start.map { $0 + FrameSpan.tolerance } ?? 0, e = end.map { $0 + 0.001 } ?? info.duration
         return s < e ? s...e : nil
     }
     private var job: ExtractionJob? {
@@ -177,10 +179,7 @@ final class AppModel {
 
     // MARK: Player
 
-    private var frameLength: Double { 1 / max(info?.fps ?? 1, 1) }
-    /// At the very end the player reports the video's length, but still shows the last frame.
-    private func clamped(_ t: Double) -> Double { min(max(0, t), max(0, (info?.duration ?? 0) - frameLength)) }
-    private var shownTime: Double { clamped(player.currentTime().seconds) }
+    private var shownFrame: FrameSpan? { info?.frame(at: player.currentTime().seconds) }
 
     func togglePlay() { if player.rate == 0 { player.play() } else { player.pause() } }
     func step(_ n: Int) { player.pause(); player.currentItem?.step(byCount: n) }
@@ -192,24 +191,25 @@ final class AppModel {
     // MARK: Picked frames
 
     func addFrame() {
-        guard info != nil, !isRunning else { return }
+        guard !isRunning else { return }
         player.pause()
-        let t = shownTime, frame = frameLength
+        guard let span = shownFrame else { return }
         mode = .picked
-        guard !picks.contains(where: { abs($0.time - t) < frame / 2 }) else { return }
-        let pick = PickedFrame(time: t)
+        guard !picks.contains(where: { $0.span.contains(span.start) }) else { return }
+        let pick = PickedFrame(span: span)
         setPicks((picks + [pick]).sorted { $0.time < $1.time }, "Add Frame")
         guard let g = thumbnailer else { return }
         Task {
-            guard let image = try? await g.image(at: CMTime(seconds: t, preferredTimescale: 90000)).image else { return }
+            guard let image = try? await g.image(at: CMTime(seconds: span.seekTime, preferredTimescale: 90000)).image else { return }
             thumbnails[pick.id] = NSImage(cgImage: image, size: .zero)
         }
     }
     /// The selected frame that the player is showing, if any.
     var currentPick: PickedFrame? {
-        guard mode == .picked, info != nil else { return nil }
-        let t = clamped(now)
-        return picks.first { abs($0.time - t) < frameLength / 2 }
+        guard mode == .picked, let info else { return nil }
+        // At the very end the player reports the video's length, but still shows the last frame.
+        let t = min(now, info.duration - 2 * FrameSpan.tolerance)
+        return picks.first { $0.span.contains(t) }
     }
     func remove(_ pick: PickedFrame) { setPicks(picks.filter { $0.id != pick.id }, "Remove Frame") }
     func removeAll() { setPicks([], "Remove All Frames") }
@@ -224,8 +224,8 @@ final class AppModel {
 
     // MARK: Part of video
 
-    func markStart() { let t = shownTime; start = t; if let e = end, e < t { end = nil } }
-    func markEnd() { let t = shownTime; end = t; if let s = start, s > t { start = nil } }
+    func markStart() { guard let t = shownFrame?.start else { return }; start = t; if let e = end, e < t { end = nil } }
+    func markEnd() { guard let t = shownFrame?.start else { return }; end = t; if let s = start, s > t { start = nil } }
     func clearRange() { start = nil; end = nil }
 
     func chooseFolder() {

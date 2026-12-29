@@ -16,6 +16,12 @@ Needs an Apple silicon Mac with macOS 26 or later.
 
 This writes the app and the DMG to `dist/`.
 
+## Test
+
+    swift test
+
+The tests make short videos whose frames carry a barcode of their number, then check that the right frames are saved.
+
 ## How HEIC stays exact
 
 Apple's own HEIC export is lossy, even at 100% quality. This app encodes each frame with x265 in lossless mode, compares the

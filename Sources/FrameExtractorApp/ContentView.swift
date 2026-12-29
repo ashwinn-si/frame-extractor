@@ -149,7 +149,7 @@ private struct Thumb: View {
 
     var body: some View {
         let isCurrent = model.currentPick == pick
-        Button { model.seek(pick.time) } label: {
+        Button { model.seek(pick.span.seekTime) } label: {
             VStack(spacing: 3) {
                 Group {
                     if let t = model.thumbnails[pick.id] { Image(nsImage: t).resizable().scaledToFit() }

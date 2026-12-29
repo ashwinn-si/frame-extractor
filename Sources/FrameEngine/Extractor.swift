@@ -76,13 +76,15 @@ public enum Extractor {
                 slots.wait()
                 let raw: RawFrame
                 do { raw = try RawFrame(pb, info: info) } catch { slots.signal(); throw error }
-                let name = String(format: "%@_%06d_%@", base, index, stamp(t))
+                // The reader gives a frame that began before the range the time of the range instead.
+                let start = index == 1 && job.range != nil ? info.storedFrame(at: t)?.start ?? t : t
+                let name = String(format: "%@_%06d_%@", base, index, stamp(start))
                 queue.async(group: group) {
                     defer { slots.signal() }
                     guard state.error == nil, !cancel.isCancelled else { return }
                     autoreleasepool {
                         do {
-                            let data = try FrameEncoder.encode(raw, time: t, info: info, format: format)
+                            let data = try FrameEncoder.encode(raw, time: start, info: info, format: format)
                             try write(data, name, format, job.folder)
                             let (n, b) = state.add(data.count)
                             progress(n, b)
@@ -148,7 +150,9 @@ public enum Extractor {
             if best != nil, t > wanted + 0.0005 { break }
             best = (pb, t)
         }
-        guard let (pb, t) = best else { throw ExtractionError.decoder("No frame was found at this position.") }
+        guard let (pb, readerTime) = best else { throw ExtractionError.decoder("No frame was found at this position.") }
+        // The reader gives a frame that began before its range the time of the range instead.
+        let t = info.storedFrame(at: readerTime)?.start ?? readerTime
         let raw = try RawFrame(pb, info: info)
         return (try FrameEncoder.encode(raw, time: t, info: info, format: format.resolved(for: info)), t)
     }

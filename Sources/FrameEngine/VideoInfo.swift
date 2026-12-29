@@ -68,6 +68,9 @@ public struct VideoInfo: @unchecked Sendable {
     public let creationDate: Date?
     public let timeZone: TimeZone
     public let make: String?, model: String?
+    /// Which stored part of the track plays when.
+    let edits: [AVAssetTrackSegment]
+    let hasSampleCursors: Bool
     /// Gaps in the timeline. The reader fills them with a blank picture that isn't in the video.
     let gaps: [Range<Double>]
     func isGap(_ t: Double) -> Bool { gaps.contains { $0.contains(t + 0.0001) } }
@@ -133,7 +136,8 @@ public struct VideoInfo: @unchecked Sendable {
         // Files without a real clock store the 1904 epoch.
         if let d = date, d.timeIntervalSince1970 < 0 { date = nil }
 
-        let gaps = ((try? await track.load(.segments)) ?? []).filter(\.isEmpty).compactMap { seg -> Range<Double>? in
+        let edits = (try? await track.load(.segments)) ?? []
+        let gaps = edits.filter(\.isEmpty).compactMap { seg -> Range<Double>? in
             let r = seg.timeMapping.target
             return r.duration.seconds > 0 ? r.start.seconds..<r.end.seconds : nil
         }
@@ -142,7 +146,8 @@ public struct VideoInfo: @unchecked Sendable {
                          width: Int(dims.width), height: Int(dims.height), depth: depth, chroma: chroma,
                          color: .read({ ext[$0 as String] }, height: min(Int(dims.width), Int(dims.height)), fullRange: full),
                          orientation: Orientation(transform), duration: range.duration.seconds, fps: Double(fps),
-                         creationDate: date, timeZone: tz, make: make, model: model, gaps: gaps)
+                         creationDate: date, timeZone: tz, make: make, model: model,
+                         edits: edits, hasSampleCursors: (try? await track.load(.canProvideSampleCursors)) ?? false, gaps: gaps)
     }
 
     private static func parseDate(_ s: String) -> Date? {
